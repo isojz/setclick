@@ -370,7 +370,7 @@ textarea.input{resize:vertical;line-height:1.6}
 
 <script>
 'use strict';
-const APP_VERSION = '1.9.0';
+const APP_VERSION = '1.10.0';
 const KEY = 'setclick:v1';
 const BPM_MIN = 20, BPM_MAX = 300;
 const DEBUG = /[?&]debug\b/.test(location.search);
@@ -561,7 +561,7 @@ function nextSetlistName() {
 // Web Audio の先読みスケジューラ。25ms ごとに「120ms 先まで」の発音を AudioContext の時計で予約する。
 // setTimeout で直接鳴らすとメインスレッドの負荷でテンポが揺れるため、この方式にしている。
 const Engine = (() => {
-  let ctx = null, master = null, gains = null, worker = null, bufs = null, keepAlive = null, fallbackTimer = 0, analyser = null;
+  let ctx = null, master = null, gains = null, worker = null, bufs = null, keepAlive = null, anchor = null, fallbackTimer = 0, analyser = null;
   let src = null;          // { kind: 'song'|'free'|'preview', setlistId, songId, title, bpm, beats, grid, dpb, kindM, ts, mix }
   let active = false;      // 再生中（UI 上）
   let scheduling = false;  // まだ先のノートを予約するか
@@ -570,6 +570,8 @@ const Engine = (() => {
   const queue = [];        // 画面表示用（発音時刻つき）
   const log = [];          // ?debug のときだけ使う
   const LOOKAHEAD = 0.12;
+  // 画面が隠れている間（ロック中・別アプリ）はタイマーが間引かれることがあるので、先まで多めに予約しておく
+  const LOOKAHEAD_HIDDEN = 1.5;
   // 再生開始の1拍目を何秒先に置くか。予約が処理される前に時刻が過ぎない最小限（音声処理の数ブロック分）
   const START_LEAD = 0.02;
   const listeners = new Set();
@@ -614,14 +616,33 @@ const Engine = (() => {
   }
   function timerStart() { if (worker) worker.postMessage('start'); else { clearInterval(fallbackTimer); fallbackTimer = setInterval(tick, 25); } }
   function timerStop() { if (worker) worker.postMessage('stop'); clearInterval(fallbackTimer); }
-  function silentWavUrl() {
-    const sr = 8000, n = 2000, buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+  // 無音（amp=0）か、聞こえないほど小さい（amp=1、16bit で ±1）WAV。8kHz モノラル
+  function quietWavUrl(sec, amp) {
+    const sr = 8000, n = Math.round(sr * sec), buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
     const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
     w(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8, 'WAVE'); w(12, 'fmt ');
     v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
     v.setUint32(24, sr, true); v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
     w(36, 'data'); v.setUint32(40, n * 2, true);
+    if (amp) for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, i % 2 ? -amp : amp, true);
     return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+  }
+  // Android の Chrome は audio 要素が鳴っているときだけ通知（メディアの操作）を出し、画面を消しても音を止めない。
+  // Web Audio だけでは出ないので、再生中はほぼ無音の audio 要素を一緒に流す（5 秒未満だと通知が出ない、
+  // 完全な無音だと鳴っていない扱いになる → 10 秒・振幅 ±1）。
+  // iOS は Web Audio だけで「再生中」に出る（audio 要素があるとそちらが選ばれる）ので流さない
+  const useAnchor = !isIOS && 'mediaSession' in navigator;
+  function anchorOn(on) {
+    if (!useAnchor) return;
+    if (on) {
+      if (!anchor) {
+        anchor = new Audio(quietWavUrl(10, 1));
+        anchor.loop = true;
+        // 電話や他のアプリの再生で OS に止められたら、メトロノームも止めて通知の表示と合わせる
+        anchor.addEventListener('pause', () => { if (active && anchor.paused && src?.kind !== 'preview') stop(); });
+      }
+      anchor.play().catch(() => {});
+    } else if (anchor && !anchor.paused) anchor.pause();
   }
   // ユーザー操作の中で呼ぶ（ブラウザの自動再生制限の解除）
   function unlock() {
@@ -633,14 +654,14 @@ const Engine = (() => {
     n.connect(ctx.destination); n.start(0);
     // 古い iOS はマナーモード中に Web Audio が鳴らないので、無音の audio 要素を流して回避
     if (isIOS && !('audioSession' in navigator)) {
-      if (!keepAlive) { keepAlive = new Audio(silentWavUrl()); keepAlive.loop = true; }
+      if (!keepAlive) { keepAlive = new Audio(quietWavUrl(0.25, 0)); keepAlive.loop = true; }
       keepAlive.play().catch(() => {});
     }
   }
   const interval = () => 60 / src.bpm / src.grid; // 1ティックの長さ（1拍 = grid ティック）
   function tick() {
     if (!scheduling || !ctx) return;
-    const horizon = ctx.currentTime + LOOKAHEAD;
+    const horizon = ctx.currentTime + (document.hidden ? LOOKAHEAD_HIDDEN : LOOKAHEAD);
     const iv = interval();
     for (;;) {
       const t = anchorTime + (idx - anchorIdx) * iv;
@@ -694,10 +715,25 @@ const Engine = (() => {
     scheduled = [];
     queue.length = 0;
   }
+  // 画面に戻ったとき：隠れている間に多めに予約した分を取り消し、通常の先読みに戻す（± がすぐ効くように）
+  function trimAhead() {
+    if (!active || !scheduling || !ctx) return;
+    const iv = interval();
+    const keep = anchorIdx + Math.max(0, Math.ceil((ctx.currentTime + LOOKAHEAD - anchorTime) / iv));
+    if (keep >= idx) return;
+    const cut = anchorTime + (keep - anchorIdx) * iv - 1e-4;
+    for (const s of scheduled) if (s.time >= cut) { try { s.n.stop(); } catch {} }
+    scheduled = scheduled.filter(s => s.time < cut);
+    while (queue.length && queue[queue.length - 1].time >= cut) queue.pop();
+    if (DEBUG) while (log.length && log[log.length - 1].t >= cut) log.pop();
+    idx = keep;
+  }
+  document.addEventListener('visibilitychange', () => { if (document.hidden) tick(); else trimAhead(); });
   function finish() {
     endTimer = 0; active = false; scheduling = false;
     timerStop();
     if (keepAlive) keepAlive.pause();
+    anchorOn(false);
     wake(false);
     emit();
   }
@@ -708,6 +744,7 @@ const Engine = (() => {
     src = { ...next, mix: { ...next.mix } };
     applyMixGains(false);
     active = true; scheduling = true;
+    anchorOn(src.kind !== 'preview');
     idx = 0; anchorIdx = 0;
     anchorTime = ctx.currentTime + START_LEAD;
     const bars = S.settings.countBars;
@@ -722,6 +759,7 @@ const Engine = (() => {
     active = false; scheduling = false;
     timerStop(); cancelScheduled();
     if (keepAlive) keepAlive.pause();
+    anchorOn(false);
     wake(false);
     emit();
   }
@@ -937,6 +975,7 @@ function renderDock() {
   play.disabled = !src && !sl.songs.length;
   $('#prevBtn').disabled = !(i > 0);
   $('#nextBtn').disabled = !(i >= 0 && i < sl.songs.length - 1);
+  updateNowPlaying();
   ensureDots($('#dockBeats'), p);
 }
 
@@ -952,6 +991,7 @@ function renderFree() {
   now.hidden = !(active && src?.kind === 'song');
   if (!now.hidden) now.textContent = `再生中: ${src.title}（${src.bpm} BPM）`;
   ensureDots($('#freeBeats'), active && src?.kind === 'free' ? src : toEngine(S.free));
+  updateNowPlaying();
 }
 
 // 下端に固定したバー（セトリ＝プレイヤー、フリー＝再生ボタン）の高さぶん本文に余白を取る
@@ -1033,6 +1073,48 @@ Engine.on(() => {
   renderDock(); updateMarks(); renderFree();
   if (Engine.active) ensureRaf();
 });
+
+/* ================= ロック画面・コントロールセンターの操作（Media Session） ================= */
+// Android は再生中に流すほぼ無音の audio 要素（Engine の anchorOn）で、iOS 17.5 以降は audioSession 'playback' の Web Audio で、
+// 通知・ロック画面に「再生中」として出る。そこへ曲名・BPM・セトリ名を渡し、再生／停止と前後の曲のボタンをつなぐ
+// （イヤホンのボタンでも同じ操作になる）
+var mediaSession = 'mediaSession' in navigator ? navigator.mediaSession : null;
+var npKey = null, npSong = null;
+function nowPlayingTarget() {
+  const src = liveSrc();
+  if (src?.kind === 'free' || (!src && ui.view === 'free')) return { title: 'フリー', bpm: (src || S.free).bpm, album: 'SetClick', song: false };
+  if (src) return { title: src.title, bpm: src.bpm, album: S.setlists.find(s => s.id === src.setlistId)?.name, song: true };
+  const t = dockTarget();
+  return t ? { title: t.song.title, bpm: t.song.bpm, album: cur().name, song: true } : null;
+}
+function setMediaAction(action, fn) { try { mediaSession.setActionHandler(action, fn); } catch { /* 未対応の操作 */ } }
+function updateNowPlaying() {
+  if (!mediaSession) return;
+  const t = nowPlayingTarget(), live = !!liveSrc();
+  const key = t ? `${t.title}\n${t.bpm}\n${t.album}` : '';
+  if (key !== npKey) {
+    npKey = key;
+    try {
+      mediaSession.metadata = t && window.MediaMetadata ? new MediaMetadata({
+        title: t.title, artist: `${t.bpm} BPM`, album: t.album || 'SetClick',
+        artwork: ['192', '512'].map(n => ({ src: new URL(`icon-${n}.png`, location.href).href, sizes: `${n}x${n}`, type: 'image/png' })),
+      }) : null;
+    } catch {}
+  }
+  mediaSession.playbackState = live ? 'playing' : t ? 'paused' : 'none';
+  // 前後の曲はセトリの曲のときだけ（フリーでは出さない）
+  if (!!t?.song !== npSong) {
+    npSong = !!t?.song;
+    setMediaAction('previoustrack', npSong ? () => step(-1) : null);
+    setMediaAction('nexttrack', npSong ? () => step(1) : null);
+  }
+}
+if (mediaSession) {
+  const stopFromRemote = () => { if (liveSrc()) Engine.stop(); };
+  setMediaAction('play', () => { if (!liveSrc()) (ui.view === 'free' ? freeToggle : dockPlay)(); });
+  setMediaAction('pause', stopFromRemote);
+  setMediaAction('stop', stopFromRemote);
+}
 
 /* ================= 小物 ================= */
 function holdRepeat(btn, fn) {
